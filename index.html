@@ -85,12 +85,14 @@
   }
   .actions {
     display: flex;
-    gap: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
     pointer-events: auto;
   }
   button {
     min-height: 44px;
-    padding: 0 22px;
+    padding: 0 18px;
     border: 1px solid transparent;
     border-radius: 22px;
     font: inherit;
@@ -100,14 +102,16 @@
     cursor: pointer;
   }
   #uploadBtn { background: #ff6fae; color: #2a0b1a; }
-  #restoreBtn {
+  #restoreBtn, #musicBtn {
     background: rgba(255, 255, 255, 0.08);
     border-color: rgba(255, 255, 255, 0.3);
     color: #f4ede2;
   }
+  #musicBtn[aria-pressed="true"] { border-color: #ffd98a; color: #ffd98a; }
   button:active { transform: translateY(1px); }
   button:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
-  @media (max-height: 480px) {
+  /* 又矮又宽（手机横屏）时把提示和按钮排成一行；又矮又窄时仍然上下排、按钮可以换行 */
+  @media (max-height: 480px) and (min-width: 600px) {
     .hud {
       flex-direction: row;
       justify-content: center;
@@ -115,17 +119,19 @@
       padding-top: 4px;
       padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
     }
-    #status { max-width: 46vw; min-height: 44px; align-items: center; }
+    #status { max-width: 34vw; min-height: 44px; align-items: center; }
+    .actions { flex-wrap: nowrap; }
   }
 </style>
 </head>
 <body>
-<canvas id="scene" aria-label="可以拖动旋转的 3D 圣诞树"></canvas>
+<canvas id="scene" aria-label="可以拖动旋转和俯仰的 3D 圣诞树"></canvas>
 <div class="hud" id="hud">
-  <p id="status" role="status" aria-live="polite">拖动可以旋转圣诞树，上传图片可以换掉爱心。</p>
+  <p id="status" role="status" aria-live="polite">左右拖动旋转，上下拖动俯仰，上传图片可换掉爱心。</p>
   <div class="actions">
     <button id="uploadBtn" type="button">上传图片</button>
     <button id="restoreBtn" type="button">恢复爱心</button>
+    <button id="musicBtn" type="button" aria-pressed="false">播放音乐</button>
   </div>
   <input id="fileInput" type="file" accept="image/*" hidden>
 </div>
@@ -161,17 +167,64 @@ const SWAY_AMPLITUDE = 0.045;
 const TILT_STEP = 2.1;
 const TILT_AMPLITUDE = 0.05;
 
+const BACK_BRIGHTNESS = 0.42;               // 转到树背面的挂饰压暗到这个亮度
+const DEPTH_FADE = 0.3;                     // 挂饰转过正侧面后，深度让位在这段里收回到 0（按朝向值算，约 90°～107°）
+
 const DRAG_RAD_PER_PX = 0.0072;
 const IDLE_SPIN = 0.09;                     // 空闲时慢转，弧度每秒
 const MAX_SPIN = 6;
 const MAX_TEXTURE_SIDE = 1024;
-const CAMERA_FOV = 44;
-const CAMERA_LIFT = 0.2;                    // 相机比注视点高出「距离 × 这个数」，略微俯视
+const CAMERA_FOV = 56;                      // 视角放宽、镜头拉近，近大远小更明显
+// 俯仰：相机比注视点高出「距离 × pitch」。上下拖动在这个范围里改。
+const PITCH_MIN = 0.08;
+const PITCH_MAX = 0.52;
+const PITCH_DEFAULT = 0.26;
+const PITCH_PER_PX = 0.0016;
+const VIEW_STEPS = 7;                       // 取景按这么多档俯仰预先算好，中间插值
+
+const BODY_RATIO = 0.66;                    // 实心树身的半径占枝叶外沿的比例
+const RING_SIZE = 0.15;                     // 挂环贴图的边长（再乘层系数）
+const RING_MAX_OF_SHORT = 0.8;              // 很扁或很高的图：挂环贴图不超过图片短边的这么多
+const ATTACH_SCAN = 256;                    // 找挂环位置时把图缩到长边这么多像素再看
+const THREAD_RISE = 0.34;                   // 细线往上拉多高，接到树身上
+const RING_NUDGE = 0.005;                   // 挂环往镜头挪一点点，只为了排在自己的图片后面画
+// 透明物体画的先后（renderOrder，小的先画）：地面的光和细环 → 背面那半圈的投影 → 背面那半圈的挂饰和挂环
+// → 枝叶光点、灯带、雪、星空 → 朝镜头那半圈的投影 → 朝镜头那半圈的挂饰和挂环。
+// 背面的挂饰被前面的光点盖着；朝镜头的挂饰盖在光点上，它的投影能把后面的光点也压暗
+const ORDER_GROUND_GLOW = -4;
+const ORDER_CONTACT = -3.5;
+const ORDER_GROUND_RINGS = -3;
+const ORDER_BACK = -1;
+const ORDER_FRONT = 1;
+const ORDER_SHADOW_LEAD = 0.5;              // 投影比同一类的挂饰早画这么多
+const RING_OUTER = 27 / 64;                 // 环外圈半径占贴图边长的比例（画在 64×64 的画布上，外半径 27）
+const RING_HOOK = 0.4;                      // 环的下沿压进图案多少，按环外半径算
+const SHADOW_OFFSET_X = 0.065;              // 挂饰投影往左、往下错开多少（主光在右上方；再乘层系数）
+const SHADOW_OFFSET_Y = 0.085;
+const SHADOW_OPACITY = 0.55;
+const PLINTH_RADIUS = 2.85;                 // 底座半径
+const GROUND_RINGS = [3.45, 4.0];           // 底座外面，地面上两圈细环的半径
+const SNOW_COUNT = 700;
+const SNOW_HEIGHT = 12;
+const STAR_COUNT = 520;
+
+// 《铃儿响叮当》副歌（1857 年发表，早已过版权期）。每项是 [音名, 拍数]。
+const MUSIC_BEAT = 0.3;                     // 一拍多少秒
+const MUSIC_VOLUME = 0.2;
+const NOTE_HZ = { C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99 };
+const MUSIC_SCORE = [
+  ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['G5', 1], ['C5', 1.5], ['D5', 0.5], ['E5', 4],
+  ['F5', 1], ['F5', 1], ['F5', 1.5], ['F5', 0.5], ['F5', 1], ['E5', 1], ['E5', 1], ['E5', 0.5], ['E5', 0.5], ['E5', 1], ['D5', 1], ['D5', 1], ['E5', 1], ['D5', 2], ['G5', 2],
+  ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['G5', 1], ['C5', 1.5], ['D5', 0.5], ['E5', 4],
+  ['F5', 1], ['F5', 1], ['F5', 1.5], ['F5', 0.5], ['F5', 1], ['E5', 1], ['E5', 1], ['E5', 0.5], ['E5', 0.5], ['G5', 1], ['G5', 1], ['F5', 1], ['D5', 1], ['C5', 4]
+];
 
 const MSG_LOADING = '正在读取图片…';
 const MSG_REPLACED = '已换上新图片。';
 const MSG_RESTORED = '已恢复粉色爱心。';
 const MSG_FAILED = '图片读取失败，已保留当前挂饰，请换一张图片再试。';
+const MSG_NO_MUSIC = '这个浏览器放不了音乐。';
+const MSG_HINT = document.getElementById('status').textContent;   // 页面上原本那句操作提示
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -183,14 +236,22 @@ const hud = document.getElementById('hud');
 const statusEl = document.getElementById('status');
 const uploadBtn = document.getElementById('uploadBtn');
 const restoreBtn = document.getElementById('restoreBtn');
+const musicBtn = document.getElementById('musicBtn');
 const fileInput = document.getElementById('fileInput');
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setClearColor(0x060b12, 1);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(CAMERA_FOV, 1, 0.1, 400);
-const pivot = new THREE.Group();            // 整棵树都挂在这个组上，拖动只转它
+const pivot = new THREE.Group();            // 树、地面、雪和星空都挂在这个组上，拖动转的是整个场景
 scene.add(pivot);
+// 灯不跟着转。天光从上往下由冷到暖；主光从镜头右上方打过来；轮廓光从树背后左上方打过来，勾出树身的边
+scene.add(new THREE.HemisphereLight(0xdfeaff, 0x1c3326, 0.55));
+const keyLight = new THREE.DirectionalLight(0xfff0d8, 0.85);
+keyLight.position.set(5, 9, 8);
+const rimLight = new THREE.DirectionalLight(0x9cc8ff, 0.75);
+rimLight.position.set(-6, 5, -9);
+scene.add(keyLight, rimLight);
 
 function makeTexture(sourceCanvas) {
   return new THREE.CanvasTexture(sourceCanvas);
@@ -240,7 +301,9 @@ function buildFoliage() {
 
     const radialRatio = Math.pow(Math.random(), 0.44);
     const isAuraDust = i % 19 === 0;
-    const r = coneR * lobeWave * skirt * (isAuraDust ? (1.02 + Math.random() * 0.16) : radialRatio);
+    // 粒子都铺在实心树身的外面（树身半径是这里的 BODY_RATIO 倍），这样正面的粒子不会被树身挡掉
+    const shell = BODY_RATIO - 0.04 + (1.04 - BODY_RATIO) * radialRatio;
+    const r = coneR * lobeWave * skirt * (isAuraDust ? (1.02 + Math.random() * 0.16) : shell);
     const droop = -Math.pow(radialRatio, 1.85) * 0.22 * (1.0 - h * 0.55) + Math.pow(radialRatio, 4.0) * 0.06;
     const y = Math.max(0.14, TREE_BASE_Y + h * TREE_HEIGHT + droop);
 
@@ -409,14 +472,399 @@ function buildRibbons() {
   return group;
 }
 
+// --- 实心树身：挡住背面的挂饰、灯带和粒子，前后才分得开 -----------------------
+const BODY_WHORLS = 12;                       // 和粒子的枝轮层数一致，轮廓是一层层的裙边
+let bodyProfile = null;                       // 树身的轮廓线（半径, 高度），buildBody 里定
+
+// 从外面水平看过去，高度 y 处树身表面的半径。每层裙边的下沿垂得比上一层的顶还低，
+// 同一个高度可能有两段轮廓，取外面那一段
+function bodySurfaceRadius(y) {
+  let r = 0;
+  for (let i = 0; i + 1 < bodyProfile.length; i++) {
+    const a = bodyProfile[i];
+    const b = bodyProfile[i + 1];
+    const lo = Math.min(a.y, b.y);
+    const hi = Math.max(a.y, b.y);
+    if (y < lo || y > hi || hi === lo) continue;
+    r = Math.max(r, a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+  }
+  return r;
+}
+
+// 树身在树高比例 h 处、这一层里位置 t（0 下沿，1 上沿）的半径
+function bodyRadius(h, t) {
+  const frac = Math.pow(t, 1 / 0.72);
+  return BODY_RATIO * TREE_BASE_RADIUS * Math.pow(1.0 - clamp(h, 0.005, 0.995), 0.86) * (1.08 - 0.30 * frac);
+}
+
+// 高度 y 附近树身最粗能到多少（上下各放宽一点，把裙边下垂的那一截也算进去）
+function bodyRadiusNear(yLow, yHigh) {
+  let widest = 0;
+  for (let i = 0; i <= 16; i++) {
+    const h = (yLow - 0.12 + ((yHigh - yLow + 0.24) * i) / 16 - TREE_BASE_Y) / TREE_HEIGHT;
+    if (h > 0.995) continue;                  // 树顶以上没有树身
+    widest = Math.max(widest, bodyRadius(Math.max(h, 0), 0));   // t 取 0：按每层最宽的下沿算
+  }
+  return widest;
+}
+
+function buildBody() {
+  const group = new THREE.Group();
+  const profile = [new THREE.Vector2(0.001, TREE_BASE_Y + 0.02)];
+  for (let w = 0; w < BODY_WHORLS; w++) {
+    for (let j = 0; j <= 6; j++) {
+      const t = j / 6;                        // 这一层里从下沿到上沿
+      const h = clamp((w + t) / BODY_WHORLS, 0.005, 0.995);
+      profile.push(new THREE.Vector2(Math.max(0.012, bodyRadius(h, t)), TREE_BASE_Y + h * TREE_HEIGHT - 0.10 * (1 - t)));
+    }
+  }
+  profile.push(new THREE.Vector2(0.001, TREE_BASE_Y + TREE_HEIGHT * 0.995));
+  bodyProfile = profile;
+  const cone = new THREE.Mesh(new THREE.LatheGeometry(profile, 72), new THREE.MeshStandardMaterial({
+    color: 0x0d3f2c, emissive: 0x03110b, roughness: 1, metalness: 0, side: THREE.DoubleSide,
+    // 树身露在画面上的像素，模板缓冲记成 1：挂饰的投影只画在这些像素上
+    stencilWrite: true, stencilRef: 1, stencilFunc: THREE.AlwaysStencilFunc, stencilZPass: THREE.ReplaceStencilOp
+  }));
+  group.add(cone);
+  return group;
+}
+
+// --- 地面、底座、背后的光晕、星空和飘雪 ---------------------------------------
+function makeGroundGlowCanvas() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(128, 128, 4, 128, 128, 128);
+  grad.addColorStop(0, 'rgba(255, 226, 160, 0.60)');
+  grad.addColorStop(0.42, 'rgba(120, 190, 150, 0.22)');
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 256);
+  return c;
+}
+
+function makeContactShadowCanvas() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, 'rgba(0, 0, 0, 0.75)');
+  grad.addColorStop(0.8, 'rgba(0, 0, 0, 0.55)');   // 树身裙边在这一圈附近
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 256);
+  return c;
+}
+
+function buildGround() {
+  const group = new THREE.Group();
+  const glow = new THREE.Mesh(new THREE.CircleGeometry(7.5, 64), new THREE.MeshBasicMaterial({
+    map: makeTexture(makeGroundGlowCanvas()), transparent: true, opacity: 0.75, depthWrite: false, blending: THREE.AdditiveBlending
+  }));
+  glow.rotation.x = -Math.PI / 2;
+  glow.position.y = 0.004;
+  // 镜头始终在地面以上，地面上的光和细环永远在挂饰、粒子的后面：让它们在透明物体里最先画，
+  // 免得按距离排序时被排到挂饰后面画、把光叠到挂饰上
+  glow.renderOrder = ORDER_GROUND_GLOW;
+  group.add(glow);
+  for (const radius of GROUND_RINGS) {
+    const ring = new THREE.Mesh(new THREE.RingGeometry(radius - 0.014, radius + 0.014, 160), new THREE.MeshBasicMaterial({
+      color: 0xe6cfa3, transparent: true, opacity: 0.38, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide
+    }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.012;
+    ring.renderOrder = ORDER_GROUND_RINGS;
+    group.add(ring);
+  }
+  // 底座比树身最下面一层的裙边宽一圈，露出一道深色的边和金色的包边
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(PLINTH_RADIUS, PLINTH_RADIUS + 0.14, 0.09, 96), new THREE.MeshStandardMaterial({
+    color: 0x1a2026, roughness: 0.35, metalness: 0.6
+  }));
+  plinth.position.y = 0.045;
+  const trim = new THREE.Mesh(new THREE.TorusGeometry(PLINTH_RADIUS, 0.02, 10, 128), new THREE.MeshStandardMaterial({
+    color: 0xe6cfa3, emissive: 0x6b5028, roughness: 0.25, metalness: 0.85
+  }));
+  trim.rotation.x = Math.PI / 2;
+  trim.position.y = 0.092;
+  group.add(plinth, trim);
+  // 树身底下落在底座上的一圈暗影：树像是真的立在底座上
+  const contact = new THREE.Mesh(new THREE.CircleGeometry(PLINTH_RADIUS, 96), new THREE.MeshBasicMaterial({
+    map: makeTexture(makeContactShadowCanvas()), color: 0x000000, transparent: true, depthWrite: false
+  }));
+  contact.rotation.x = -Math.PI / 2;
+  contact.position.y = 0.0915;
+  contact.renderOrder = ORDER_CONTACT;
+  group.add(contact);
+  group.userData.contact = contact;
+  group.userData.plinth = plinth;
+  return group;
+}
+
+function buildStars() {
+  const positions = new Float32Array(STAR_COUNT * 3);
+  for (let i = 0; i < STAR_COUNT; i++) {
+    // 远处的一圈天幕：半径 38～60，从地平线下一点到头顶
+    const a = Math.random() * Math.PI * 2;
+    const elev = -0.12 + Math.random() * 1.25;
+    const dist = 38 + Math.random() * 22;
+    positions[i * 3] = Math.cos(a) * Math.cos(elev) * dist;
+    positions[i * 3 + 1] = Math.sin(elev) * dist;
+    positions[i * 3 + 2] = Math.sin(a) * Math.cos(elev) * dist;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  return new THREE.Points(geo, new THREE.PointsMaterial({
+    size: 1.7, sizeAttenuation: false, color: 0xcfdcf5, transparent: true, opacity: 0.8, depthWrite: false
+  }));
+}
+
+function buildSnow() {
+  const positions = new Float32Array(SNOW_COUNT * 3);
+  const sizes = new Float32Array(SNOW_COUNT);
+  const seeds = new Float32Array(SNOW_COUNT);
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const dist = 1.2 + Math.sqrt(Math.random()) * 11;     // 近处远处都有，转起来前后会错开
+    positions[i * 3] = Math.cos(a) * dist;
+    positions[i * 3 + 1] = Math.random() * SNOW_HEIGHT;
+    positions[i * 3 + 2] = Math.sin(a) * dist;
+    sizes[i] = 0.05 + Math.random() * 0.07;
+    seeds[i] = Math.random();
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+  geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+  return new THREE.Points(geo, new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: { uTime: { value: 0 }, uPxPerUnit: { value: 1000 }, uHeight: { value: SNOW_HEIGHT } },
+    vertexShader: `
+      uniform float uTime;
+      uniform float uPxPerUnit;
+      uniform float uHeight;
+      attribute float aSize;
+      attribute float aSeed;
+      varying float vFade;
+      void main() {
+        vec3 p = position;
+        p.y = mod(p.y - uTime * (0.35 + aSeed * 0.55), uHeight);
+        p.x += sin(uTime * 0.6 + aSeed * 6.283) * 0.25;
+        p.z += cos(uTime * 0.5 + aSeed * 4.1) * 0.25;
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(aSize * uPxPerUnit / max(0.6, -mv.z), 1.5, 0.05 * uPxPerUnit);
+        vFade = smoothstep(0.0, 0.8, p.y) * (1.0 - smoothstep(uHeight - 1.5, uHeight, p.y));   // 落地和刚出现时淡入淡出
+      }
+    `,
+    fragmentShader: `
+      varying float vFade;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0;
+        if (d > 1.0) discard;
+        gl_FragColor = vec4(0.94, 0.97, 1.0, (1.0 - d * d) * 0.78 * vFade);
+      }
+    `
+  }));
+}
+
+// --- 挂环和挂绳 ---------------------------------------------------------------
+// 挂环和图片一样始终正对镜头，和图片用同一个挂点、同一个摆角，所以总是一起摆、贴在一起。
+// 环扣在图案顶上正中第一个不透明的地方（爱心就是两瓣中间的凹口），细线从环顶往上往里拉到树上。
+function makeRingCanvas() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  g.lineWidth = 11;
+  g.strokeStyle = 'rgba(70, 45, 10, 0.55)';   // 外面一圈深色描边，在亮的图案上也看得清
+  g.beginPath();
+  g.arc(32, 32, 22, 0, Math.PI * 2);
+  g.stroke();
+  const gold = g.createLinearGradient(12, 10, 52, 54);
+  gold.addColorStop(0, '#fff4c8');
+  gold.addColorStop(0.45, '#f2c86a');
+  gold.addColorStop(1, '#9c6f22');
+  g.lineWidth = 8;
+  g.strokeStyle = gold;
+  g.beginPath();
+  g.arc(32, 32, 22, 0, Math.PI * 2);
+  g.stroke();
+  g.lineWidth = 2;
+  g.strokeStyle = 'rgba(255, 255, 255, 0.85)'; // 左上一道高光
+  g.beginPath();
+  g.arc(32, 32, 22, Math.PI * 1.05, Math.PI * 1.45);
+  g.stroke();
+  return c;
+}
+
+// 挂环扣在图案的哪一点，返回 { u, v }（0～1，u 从左到右、v 从上到下）。
+// 先找图案（不透明的部分）左右两边的范围，取它的横向中点；从图案最高的那一行往下，在这个中点左右各 3% 宽的
+// 一窄条里找第一个不透明的点。爱心落在两瓣中间凹口的两道斜边上，环卡在凹口里；小猫落在两耳之间的头顶；
+// 偏在一边的贴纸落在贴纸自己的头顶。往下找了图高的 25% 还没碰到（图案正中是空的，比如左右两团），
+// 就挂在最高那一行里离中点最近的那一点上。整张透明返回 { u: 0.5, v: 0 }。
+// 图先缩到长边不超过 ATTACH_SCAN 像素再读，省时间；画布读不出来会抛错（读图链路靠这一点提前走失败分支）。
+function findAttach(sheet) {
+  const k = Math.min(1, ATTACH_SCAN / Math.max(sheet.width, sheet.height));
+  const w = Math.max(1, Math.round(sheet.width * k));
+  const h = Math.max(1, Math.round(sheet.height * k));
+  const small = document.createElement('canvas');
+  small.width = w;
+  small.height = h;
+  const g = small.getContext('2d');
+  if (!g) throw new Error('拿不到画布');
+  g.drawImage(sheet, 0, 0, w, h);
+  const data = g.getImageData(0, 0, w, h).data;
+  // 「图案」的门槛按面积定：看得见的像素（不透明度 ≥ 8）里，排在前 25% 的那个不透明度叫「主体不透明度」，
+  // 门槛取它的一半，最高 128。一小块高光拉不高门槛（半透明水印的主体照样算图案）；
+  // 主体不透明、外面一圈淡阴影的贴纸，阴影照样在门槛以下。几乎完全透明的图当没有图案
+  const hist = new Uint32Array(256);
+  let visible = 0;
+  for (let i = 3; i < data.length; i += 4) if (data[i] >= 8) { hist[data[i]]++; visible++; }
+  if (visible === 0) return { u: 0.5, v: 0 };
+  let seen = 0;
+  let bodyAlpha = 255;
+  for (let a = 255; a >= 8; a--) { seen += hist[a]; if (seen >= visible * 0.25) { bodyAlpha = a; break; } }
+  const cut = Math.min(128, bodyAlpha / 2);
+  const solid = (x, y) => data[(y * w + x) * 4 + 3] > cut;
+  let top = -1;
+  let xmin = w;
+  let xmax = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!solid(x, y)) continue;
+      if (top < 0) top = y;
+      if (x < xmin) xmin = x;
+      if (x > xmax) xmax = x;
+    }
+  }
+  if (top < 0) return { u: 0.5, v: 0 };
+  const cx = (xmin + xmax + 1) / 2;           // 图案左右范围的中点（像素坐标）
+  const half = Math.max(1, w * 0.03);
+  const x0 = Math.max(0, Math.floor(cx - half));
+  const x1 = Math.min(w, Math.ceil(cx + half));
+  const lastRow = Math.min(h - 1, top + Math.floor(h * 0.25));
+  for (let y = top; y <= lastRow; y++) {
+    for (let x = x0; x < x1; x++) if (solid(x, y)) return { u: cx / w, v: y / h };
+  }
+  let best = -1;
+  for (let x = 0; x < w; x++) {
+    if (solid(x, top) && (best < 0 || Math.abs(x + 0.5 - cx) < Math.abs(best + 0.5 - cx))) best = x;
+  }
+  return { u: (best + 0.5) / w, v: top / h };
+}
+
+const ringTexture = makeTexture(makeRingCanvas());
+const attachOf = new WeakMap();             // 每张挂饰纹理的挂环位置（r128 的纹理没有 userData）
+
+function buildAttachments(list) {
+  const hangerGroup = new THREE.Group();
+  const shadowGroup = new THREE.Group();
+  const rings = [];
+  const shadows = [];
+  list.forEach((sprite) => {
+    const tierScale = sprite.userData.side / ORNAMENT_SIDE;
+    const ring = new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTexture, depthWrite: false }));
+    ring.position.copy(sprite.position);    // 和图片同一个挂点（每帧再往镜头挪 RING_NUDGE，排在图片后面画）
+    ring.userData.size = RING_SIZE * tierScale;
+    applyDepthBias(ring.material, sprite.userData.depthUniform);
+    hangerGroup.add(ring);
+    rings.push(ring);
+
+    const shadow = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: heartTexture, color: 0x000000, opacity: SHADOW_OPACITY, depthWrite: false,
+      // 只画在树身露出来的像素上（树身把这些像素的模板值写成 1）：不会落到背景、地面或别的东西上
+      stencilWrite: true, stencilWriteMask: 0, stencilRef: 1, stencilFunc: THREE.EqualStencilFunc
+    }));
+    shadow.position.copy(sprite.position);  // 和图片同一个挂点、同一个深度：图片被树身挡住的地方投影也一样被挡
+    shadow.userData.offset = [SHADOW_OFFSET_X * tierScale, SHADOW_OFFSET_Y * tierScale];
+    applyDepthBias(shadow.material, sprite.userData.depthUniform);
+    shadowGroup.add(shadow);
+    shadows.push(shadow);
+
+    // 细线的上端：挂点正上方 THREAD_RISE 高处，落在那个高度的树身表面上
+    const endY = sprite.position.y + THREAD_RISE;
+    const endR = bodySurfaceRadius(endY) * 1.01;   // 贴着树身表面外面一点，线头不被树身吞掉
+    const dist = Math.hypot(sprite.position.x, sprite.position.z);
+    sprite.userData.threadEnd = new THREE.Vector3(sprite.position.x / dist * endR, endY, sprite.position.z / dist * endR);
+
+    sprite.userData.ring = ring;
+    sprite.userData.shadow = shadow;
+  });
+  const threadGeo = new THREE.BufferGeometry();
+  threadGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(list.length * 6), 3));
+  const threads = new THREE.LineSegments(threadGeo, new THREE.LineBasicMaterial({ color: 0xf0cf7a, transparent: true, opacity: 0.9 }));
+  threads.frustumCulled = false;
+  hangerGroup.add(threads);
+  hangerGroup.userData = { rings, threads };
+  shadowGroup.userData = { shadows };
+  return { hangerGroup, shadowGroup };
+}
+
+// 换了图（或尺寸变了）以后，把每个挂饰的挂环和投影摆到位
+function layoutAttachments(texture) {
+  const attach = attachOf.get(texture) || { u: 0.5, v: 0 };
+  for (const sprite of ornaments) {
+    const { ring, shadow } = sprite.userData;
+    // 挂环的大小：按层系数；很扁或很高的图，再按图片短边收小
+    const size = Math.min(ring.userData.size, RING_MAX_OF_SHORT * Math.min(sprite.scale.x, sprite.scale.y));
+    ring.scale.set(size, size, 1);
+    const attachX = (attach.u - sprite.center.x) * sprite.scale.x;         // 扣点离挂点：横着多少、竖着多少
+    const attachY = ((1 - attach.v) - sprite.center.y) * sprite.scale.y;
+    const outer = RING_OUTER * size;
+    const ringCenterY = attachY - RING_HOOK * outer + outer;               // 环的下沿压进图案 RING_HOOK 个外半径
+    ring.center.set(0.5 - attachX / size, 0.5 - ringCenterY / size);
+    ring.userData.topX = attachX;                                          // 细线从环顶这一点拉出去
+    ring.userData.topY = ringCenterY + outer * 0.85;
+
+    shadow.material.map = texture;
+    shadow.scale.copy(sprite.scale);
+    shadow.center.set(                      // 中心点往右上挪，画出来就往左下错开
+      sprite.center.x + shadow.userData.offset[0] / sprite.scale.x,
+      sprite.center.y + shadow.userData.offset[1] / sprite.scale.y
+    );
+  }
+}
+
+// 每一帧：挂环和投影跟着图片摆、跟着明暗；细线一头在树上，一头跟着环顶走
+const camRight = new THREE.Vector3();
+const camUp = new THREE.Vector3();
+const camBack = new THREE.Vector3();
+const pivotInverse = new THREE.Quaternion();
+function syncAttachments() {
+  camera.updateMatrixWorld();
+  const m = camera.matrixWorld.elements;
+  pivotInverse.copy(pivot.quaternion).invert();
+  camRight.set(m[0], m[1], m[2]).applyQuaternion(pivotInverse);   // 屏幕的右、上和朝镜头的方向，换算到树自己的坐标里
+  camUp.set(m[4], m[5], m[6]).applyQuaternion(pivotInverse);
+  camBack.set(m[8], m[9], m[10]).applyQuaternion(pivotInverse);
+  const line = hangers.userData.threads.geometry.attributes.position;
+  ornaments.forEach((sprite, i) => {
+    const { ring, shadow } = sprite.userData;
+    const rot = sprite.material.rotation;
+    ring.material.rotation = rot;
+    shadow.material.rotation = rot;
+    ring.material.color.copy(sprite.material.color);
+    const p = sprite.position;
+    ring.position.copy(p).addScaledVector(camBack, RING_NUDGE);
+    const c = Math.cos(rot);
+    const s = Math.sin(rot);
+    const ox = ring.userData.topX * c - ring.userData.topY * s;
+    const oy = ring.userData.topX * s + ring.userData.topY * c;
+    line.setXYZ(i * 2, p.x + camRight.x * ox + camUp.x * oy, p.y + camRight.y * ox + camUp.y * oy, p.z + camRight.z * ox + camUp.z * oy);
+    const e = sprite.userData.threadEnd;
+    line.setXYZ(i * 2 + 1, e.x, e.y, e.z);
+  });
+  line.needsUpdate = true;
+}
+
 // --- 树顶星 -----------------------------------------------------------------
 function buildStar() {
   const group = new THREE.Group();
   group.position.set(0, STAR_Y, 0);
 
   const core = new THREE.Group();
-  const bright = new THREE.MeshBasicMaterial({ color: 0xfff4d6 });
-  const warm = new THREE.MeshBasicMaterial({ color: 0xf2c877 });
+  const bright = new THREE.MeshStandardMaterial({ color: 0xfff4d6, emissive: 0xc9a25a, emissiveIntensity: 0.75, roughness: 0.18, metalness: 0.5 });
+  const warm = new THREE.MeshStandardMaterial({ color: 0xf2c877, emissive: 0x9a7435, emissiveIntensity: 0.7, roughness: 0.22, metalness: 0.6 });
   const tall = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), bright);
   tall.scale.set(0.92, 1.42, 0.52);
   const wide = new THREE.Mesh(new THREE.OctahedronGeometry(0.30, 0), warm);
@@ -427,6 +875,11 @@ function buildStar() {
   core.add(tall, wide, diag);
   group.add(core);
   group.userData.core = core;
+
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.012, 10, 72), warm);
+  ring.rotation.x = Math.PI * 0.36;
+  group.add(ring);
+  group.userData.ring = ring;
 
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({
     map: glowTexture, color: 0xffd98f, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false
@@ -443,6 +896,7 @@ function buildStar() {
 }
 
 // --- 挂饰 -------------------------------------------------------------------
+// 默认的粉色爱心：左上亮、右下深，边缘往里压暗，再加高光，看起来是鼓起来的一颗
 function makeHeartCanvas() {
   const c = document.createElement('canvas');
   c.width = c.height = 256;
@@ -451,40 +905,86 @@ function makeHeartCanvas() {
   const s = 7.25;
   const cx = 128;
   const cy = 109.5;
-  g.beginPath();
+  const heart = new Path2D();
   for (let i = 0; i <= 120; i++) {
     const t = (i / 120) * Math.PI * 2;
     const x = cx + 16 * Math.pow(Math.sin(t), 3) * s;
     const y = cy - (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) * s;
-    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    if (i === 0) heart.moveTo(x, y); else heart.lineTo(x, y);
   }
-  g.closePath();
-  g.fillStyle = '#ff6fae';
-  g.fill();
-  g.lineJoin = 'round';
-  g.lineWidth = 5;
-  g.strokeStyle = '#ffa6cc';
-  g.stroke();
-  // 左上一小块高光
+  heart.closePath();
+  const base = g.createRadialGradient(92, 80, 6, 132, 128, 150);
+  base.addColorStop(0, '#ffd3e8');
+  base.addColorStop(0.3, '#ff86bd');
+  base.addColorStop(0.62, '#ff62a8');
+  base.addColorStop(1, '#b8306f');
+  g.fillStyle = base;
+  g.fill(heart);
   g.save();
-  g.translate(72, 52);
-  g.rotate(-0.6);
-  g.fillStyle = 'rgba(255, 255, 255, 0.55)';
+  g.clip(heart);
+  g.lineJoin = 'round';
+  g.shadowColor = 'rgba(105, 10, 55, 0.6)';   // 边缘往里一圈暗影
+  g.shadowBlur = 24;
+  g.lineWidth = 26;
+  g.strokeStyle = 'rgba(120, 15, 65, 0.32)';
+  g.stroke(heart);
+  g.shadowBlur = 0;
+  const glow = g.createRadialGradient(80, 64, 2, 80, 64, 40);   // 左瓣一大片柔光
+  glow.addColorStop(0, 'rgba(255, 255, 255, 0.8)');
+  glow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  g.fillStyle = glow;
   g.beginPath();
-  g.ellipse(0, 0, 17, 8, 0, 0, Math.PI * 2);
+  g.ellipse(80, 64, 40, 26, -0.6, 0, Math.PI * 2);
+  g.fill();
+  const glow2 = g.createRadialGradient(182, 68, 1, 182, 68, 22); // 右瓣一小片
+  glow2.addColorStop(0, 'rgba(255, 255, 255, 0.45)');
+  glow2.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  g.fillStyle = glow2;
+  g.beginPath();
+  g.arc(182, 68, 22, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = 'rgba(255, 255, 255, 0.95)';   // 一个小亮点
+  g.beginPath();
+  g.ellipse(70, 55, 8, 4.5, -0.6, 0, Math.PI * 2);
   g.fill();
   g.restore();
+  g.lineWidth = 3;
+  g.strokeStyle = 'rgba(255, 196, 224, 0.9)';   // 细亮边
+  g.stroke(heart);
   return c;
 }
 
 const HEART_ASPECT = 1;
-const heartTexture = makeTexture(makeHeartCanvas());
+const heartCanvas = makeHeartCanvas();
+const heartTexture = makeTexture(heartCanvas);
+attachOf.set(heartTexture, findAttach(heartCanvas));
 let userTexture = null;     // 当前挂着的用户图片纹理；挂的是爱心时为 null
 let loadSeq = 0;            // 每次选图、每次点恢复都加一；读图回来发现它变了，结果就作废
 
 function setOrnamentSize(sprite, aspect) {
   const side = sprite.userData.side;
   sprite.scale.set(side * Math.min(1, aspect), side * Math.min(1, 1 / aspect), 1);
+}
+
+// 挂饰是一张始终正对镜头的平面图，深度按挂点算。越靠树顶，挂点离树轴越近，图转到侧面时朝里的那一角
+// 会落到树身表面的后面、被切掉一块。这里算出每个挂饰需要「往镜头方向让出多少深度」，
+// 让转到正侧面之前（朝镜头的那半圈）图都完整。转过侧面以后让位逐渐收回（见 shadeOrnaments），背面的照常被树身挡住。
+function ornamentDepthBias(radius, y, side) {
+  const inner = radius - side * 0.62;         // 图朝里的那条边离树轴多远（含摆动的余量）
+  const body = bodyRadiusNear(y - side * 1.07, y + side * 0.15);
+  if (body <= inner) return 0;                // 图根本够不着树身
+  return Math.sqrt(body * body - Math.max(0, inner) * Math.max(0, inner)) * 1.25 + 0.08;
+}
+
+// 只改写进深度缓冲的深度，屏幕上的位置和大小不变。uniform 是每个挂饰自己的一份，每帧由 shadeOrnaments 改值。
+function applyDepthBias(material, uniform) {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uDepthBias = uniform;
+    shader.vertexShader = 'uniform float uDepthBias;\n' + shader.vertexShader.replace(
+      'gl_Position = projectionMatrix * mvPosition;',
+      'gl_Position = projectionMatrix * mvPosition;\n\tvec4 nearer = projectionMatrix * ( mvPosition + vec4( 0.0, 0.0, uDepthBias, 0.0 ) );\n\tgl_Position.z = nearer.z / nearer.w * gl_Position.w;'
+    );
+  };
 }
 
 function buildOrnaments() {
@@ -496,15 +996,20 @@ function buildOrnaments() {
       const theta = (k / tier.count) * Math.PI * 2 + phase;
       const y = TREE_BASE_Y + tier.hNorm * TREE_HEIGHT + 0.32 + Math.sin(index * 2.41) * 0.045;
       const radius = TREE_BASE_RADIUS * Math.pow(1.0 - tier.hNorm, 0.88) * 0.98 + 0.16;
+      const side = ORNAMENT_SIDE * tier.scale;
       const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: heartTexture, depthWrite: false }));
       sprite.center.set(0.5, ORNAMENT_ANCHOR_Y);
       sprite.position.set(Math.sin(theta) * radius, y, Math.cos(theta) * radius);
       sprite.userData = {
         index,
         tier: tierIdx,
-        side: ORNAMENT_SIDE * tier.scale,
+        side,
+        radius,
+        depthBias: ornamentDepthBias(radius, y, side),
+        depthUniform: { value: 0 },           // 每帧按朝向在 0 和 depthBias 之间调
         phase: Math.random() * Math.PI * 2
       };
+      applyDepthBias(sprite.material, sprite.userData.depthUniform);
       setOrnamentSize(sprite, HEART_ASPECT);
       pivot.add(sprite);
       list.push(sprite);
@@ -513,11 +1018,48 @@ function buildOrnaments() {
   return list;
 }
 
+// 场景转到 angle 时，按每个挂饰朝不朝镜头调明暗：正面全亮，转到背面压暗
+function shadeOrnaments(angle) {
+  const s = Math.sin(angle);
+  const c = Math.cos(angle);
+  for (const sprite of ornaments) {
+    const p = sprite.position;
+    const front = (-p.x * s + p.z * c) / sprite.userData.radius;   // 1 正对镜头，-1 在正背面
+    const k = clamp((front + 0.55) / 0.9, 0, 1);
+    sprite.material.color.setScalar(BACK_BRIGHTNESS + (1 - BACK_BRIGHTNESS) * k * k * (3 - 2 * k));
+    // 朝镜头的半圈里深度往前让，图不被树身切角；转过侧面后收回，背面的挂饰照常被树身挡住
+    sprite.userData.depthUniform.value = sprite.userData.depthBias * clamp((front + DEPTH_FADE) / DEPTH_FADE, 0, 1);
+    // 画的先后：朝镜头那半圈的挂饰盖在光点上，背面那半圈的被光点盖着；投影比自己这一类的挂饰先画
+    const order = front >= 0 ? ORDER_FRONT : ORDER_BACK;
+    sprite.renderOrder = order;
+    const { ring, shadow } = sprite.userData;
+    if (ring) ring.renderOrder = order;
+    if (shadow) shadow.renderOrder = order - ORDER_SHADOW_LEAD;
+  }
+}
+
+const body = buildBody();
 const foliage = buildFoliage();
 const ribbons = buildRibbons();
 const star = buildStar();
-pivot.add(foliage, ribbons, star);
+const ground = buildGround();
+const stars = buildStars();
+const snow = buildSnow();
+const backGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: glowTexture, color: 0x3f8f72, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false
+}));
+backGlow.position.set(0, 3.8, 0);
+backGlow.scale.set(17, 17, 1);
+const scenery = new THREE.Group();          // 树以外的布景
+scenery.add(backGlow, ground, stars, snow);
+pivot.add(scenery, body, foliage, ribbons, star);
+// 枝叶光点、灯带、雪、星空用默认的先后（0），挂饰按朝向排在它们之前或之后，见 ORDER_* 和 shadeOrnaments
 const ornaments = buildOrnaments();
+const attachments = buildAttachments(ornaments);
+const hangers = attachments.hangerGroup;    // 64 个挂环和 64 根细线
+const shadows = attachments.shadowGroup;    // 64 个挂饰投影
+pivot.add(shadows, hangers);
+layoutAttachments(heartTexture);
 
 // ---------------------------------------------------------------------------
 // 换图与恢复
@@ -533,6 +1075,7 @@ function applyOrnamentTexture(texture, aspect) {
     sprite.material.map = texture;
     setOrnamentSize(sprite, aspect);
   }
+  layoutAttachments(texture);               // 投影换成同一张图；挂环挪到新图案的顶上
   userTexture = texture === heartTexture ? null : texture;
   if (previous && previous !== texture) previous.dispose();
 }
@@ -555,6 +1098,7 @@ async function replaceOrnamentImage(file) {
     const img = new Image();
     img.src = objectUrl;
     await img.decode();
+    if (seq !== loadSeq) return;              // 解码期间又选了图或点了恢复：这次作废，后面的缩图、读像素都不做了
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     if (!(w > 0 && h > 0)) throw new Error('图片宽高为 0');
@@ -565,8 +1109,10 @@ async function replaceOrnamentImage(file) {
     const ctx = sheet.getContext('2d');
     if (!ctx) throw new Error('拿不到画布');
     ctx.drawImage(img, 0, 0, sheet.width, sheet.height);
-    ctx.getImageData(0, 0, 1, 1);           // 个别图片会让画布不可读，那样的画布传不进显卡：在这里就抛错，走失败分支
+    // 找挂环的位置要读画布的像素。个别图片会让画布不可读，那样的画布也传不进显卡：在这里就抛错，走失败分支
+    const attach = findAttach(sheet);
     candidate = makeTexture(sheet);
+    attachOf.set(candidate, attach);
     if (seq !== loadSeq) return;            // 期间又选了图或点了恢复：这次作废
     applyOrnamentTexture(candidate, w / h);
     committed = true;
@@ -588,12 +1134,121 @@ fileInput.addEventListener('change', () => {
 restoreBtn.addEventListener('click', restoreHearts);
 
 // ---------------------------------------------------------------------------
-// 拖动旋转（鼠标、手指、触控笔同一套）
+// 音乐：浏览器现场合成，不带音频文件。浏览器不许网页自己出声，所以点了按钮才开始。
+// ---------------------------------------------------------------------------
+const MUSIC_LOOP_SECONDS = MUSIC_SCORE.reduce((sum, note) => sum + note[1], 0) * MUSIC_BEAT;
+let audioCtx = null;        // 第一次点「播放音乐」时才创建
+let musicMaster = null;
+let musicOn = false;
+let musicNextLoopAt = 0;    // 下一遍从音频时钟的哪一刻开始
+let musicLoopsScheduled = 0;
+let musicTimer = 0;
+let musicSyncSeq = 0;       // 每发起一次启动或暂停就加一，用来认出迟到的旧结果
+
+// 一个音：基音加两个泛音，起音很快、慢慢衰减，像八音盒
+function playNote(ctx, out, hz, when, seconds) {
+  const ring = Math.max(0.5, seconds * 1.6);
+  const envelope = ctx.createGain();
+  envelope.gain.setValueAtTime(0.0001, when);
+  envelope.gain.exponentialRampToValueAtTime(1, when + 0.008);
+  envelope.gain.exponentialRampToValueAtTime(0.0001, when + ring);
+  envelope.connect(out);
+  for (const [multiple, level] of [[1, 0.6], [2, 0.28], [4, 0.1]]) {
+    const osc = ctx.createOscillator();
+    const part = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = hz * multiple;
+    part.gain.value = level;
+    osc.connect(part);
+    part.connect(envelope);
+    osc.start(when);
+    osc.stop(when + ring + 0.05);
+  }
+}
+
+// 从 startAt 起把整首排进音频时钟，返回这一遍结束的时刻
+function scheduleMusicLoop(ctx, out, startAt) {
+  let when = startAt;
+  for (const [name, beats] of MUSIC_SCORE) {
+    playNote(ctx, out, NOTE_HZ[name], when, beats * MUSIC_BEAT);
+    when += beats * MUSIC_BEAT;
+  }
+  return when;
+}
+
+// 定时看一眼：快播完这一遍时把下一遍接上
+function tickMusic() {
+  if (!musicOn || !audioCtx || audioCtx.state !== 'running') return;
+  if (musicNextLoopAt < audioCtx.currentTime) musicNextLoopAt = audioCtx.currentTime + 0.12;
+  if (audioCtx.currentTime > musicNextLoopAt - 1.5) {
+    scheduleMusicLoop(audioCtx, musicMaster, musicNextLoopAt);
+    musicNextLoopAt += MUSIC_LOOP_SECONDS;
+    musicLoopsScheduled++;
+  }
+}
+
+function showMusicState() {
+  musicBtn.textContent = musicOn ? '暂停音乐' : '播放音乐';
+  musicBtn.setAttribute('aria-pressed', String(musicOn));
+}
+
+// 让音频跟上两件事：用户想不想放（musicOn），页面在不在前台。暂停是挂起音频时钟，再放会从停下的地方接着来。
+function syncMusic() {
+  if (musicOn && !audioCtx) {
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AudioContextClass();
+      musicMaster = audioCtx.createGain();
+      musicMaster.gain.value = MUSIC_VOLUME;
+      musicMaster.connect(audioCtx.destination);
+    } catch (err) {
+      audioCtx = null;
+      musicOn = false;
+      showMusicState();
+      setStatus(MSG_NO_MUSIC);
+      return;
+    }
+  }
+  if (!audioCtx) return;
+  const shouldPlay = musicOn && !document.hidden;
+  const seq = ++musicSyncSeq;
+  const done = shouldPlay ? audioCtx.resume() : audioCtx.suspend();
+  Promise.resolve(done).then(() => {
+    // 音频那边做完的时候，用户可能已经又点过一次，或者切过前后台：按最新的意图再对一次
+    const want = musicOn && !document.hidden;
+    if (want !== shouldPlay) { syncMusic(); return; }
+    if (shouldPlay && statusEl.textContent === MSG_NO_MUSIC) setStatus(MSG_HINT);   // 重试成功了，撤掉上次的失败提示
+    tickMusic();
+  }, () => {
+    // 启动失败：按钮退回「播放音乐」并提示，点一下可以重试。只认最新那次请求的结果，迟到的旧失败不管
+    if (seq === musicSyncSeq && shouldPlay && musicOn) {
+      musicOn = false;
+      showMusicState();
+      setStatus(MSG_NO_MUSIC);
+    }
+  });
+  if (shouldPlay && !musicTimer) musicTimer = setInterval(tickMusic, 250);
+}
+
+// 每次点按立刻改「想不想放」，不等音频那边启动完；连点两下就是先开后关
+function toggleMusic() {
+  musicOn = !musicOn;
+  showMusicState();
+  syncMusic();
+}
+
+musicBtn.addEventListener('click', toggleMusic);
+document.addEventListener('visibilitychange', syncMusic);   // 切到后台就停，回来接着放
+
+// ---------------------------------------------------------------------------
+// 拖动（鼠标、手指、触控笔同一套）：左右转整个场景，上下改俯仰
 // ---------------------------------------------------------------------------
 let yaw = 0;
 let yawVelocity = IDLE_SPIN;
+let pitch = PITCH_DEFAULT;
 let dragPointerId = null;
 let dragLastX = 0;
+let dragLastY = 0;
 let dragLastMs = 0;
 
 function onPointerDown(e) {
@@ -601,6 +1256,7 @@ function onPointerDown(e) {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   dragPointerId = e.pointerId;
   dragLastX = e.clientX;
+  dragLastY = e.clientY;
   dragLastMs = performance.now();
   yawVelocity = 0;
   canvas.classList.add('dragging');
@@ -611,11 +1267,17 @@ function onPointerMove(e) {
   if (e.pointerId !== dragPointerId) return;
   const now = performance.now();
   const dx = e.clientX - dragLastX;
+  const dy = e.clientY - dragLastY;
   const dt = Math.max(0.004, (now - dragLastMs) / 1000);
   dragLastX = e.clientX;
+  dragLastY = e.clientY;
   dragLastMs = now;
   yaw += dx * DRAG_RAD_PER_PX;
   yawVelocity = clamp((dx * DRAG_RAD_PER_PX) / dt, -MAX_SPIN, MAX_SPIN);
+  if (dy !== 0) {
+    pitch = clamp(pitch + dy * PITCH_PER_PX, PITCH_MIN, PITCH_MAX);   // 往下拖：镜头升高，俯视得更多
+    applyView();
+  }
 }
 
 function onPointerEnd(e) {
@@ -635,10 +1297,11 @@ canvas.addEventListener('lostpointercapture', onPointerEnd);
 // 取景：整棵树（含最外圈挂饰和树顶星）放进按钮条上方的区域
 // ---------------------------------------------------------------------------
 const fitPoint = new THREE.Vector3();
-let lookY = 4.2;
+const viewTable = [];       // 每档俯仰下算好的 { lift, distance, lookY }
 
-function placeCamera(distance) {
-  camera.position.set(0, lookY + distance * CAMERA_LIFT, distance);
+// 相机在注视点 (0, lookY, 0) 的正前方 distance 处，再抬高 distance × lift
+function placeCamera(distance, lift, lookY) {
+  camera.position.set(0, lookY + distance * lift, distance);
   camera.lookAt(0, lookY, 0);
   camera.updateMatrixWorld();
 }
@@ -660,10 +1323,11 @@ function accumulateBounds(bounds, x, y, z, left, right, up, down, width, height)
   }
 }
 
-function measureTree(distance, width, height) {
-  placeCamera(distance);
+function measureTree(distance, lift, lookY, width, height) {
+  placeCamera(distance, lift, lookY);
   const bounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
-  const STEPS = 72;
+  const STEPS = 48;
+  const outerRing = GROUND_RINGS[GROUND_RINGS.length - 1];
   for (let s = 0; s < STEPS; s++) {
     const a = (s / STEPS) * Math.PI * 2;
     const sin = Math.sin(a);
@@ -678,9 +1342,44 @@ function measureTree(distance, width, height) {
     for (const ring of foliageProfile) {
       if (ring.r > 0) accumulateBounds(bounds, sin * ring.r, ring.y, cos * ring.r, 0.06, 0.06, 0.06, 0.06, width, height);
     }
+    accumulateBounds(bounds, sin * outerRing, 0.012, cos * outerRing, 0.03, 0.03, 0.03, 0.03, width, height);   // 地面最外一圈细环
   }
   accumulateBounds(bounds, 0, STAR_Y, 0, 0.7, 0.7, 1.3, 0.5, width, height);   // 往上留出星的光晕
   return bounds;
+}
+
+// 给定俯仰，找出刚好把整棵树放进可用区域的距离和注视点高度
+function solveView(lift, width, height, usable) {
+  const margin = 10;
+  let lookY = 3.9;
+  let distance = 12;
+  for (let pass = 0; pass < 3; pass++) {
+    let lo = 5;
+    let hi = 120;
+    for (let i = 0; i < 18; i++) {
+      const mid = (lo + hi) / 2;
+      const b = measureTree(mid, lift, lookY, width, height);
+      const fits = b.minX >= margin && b.maxX <= width - margin && b.minY >= margin && b.maxY <= usable - margin;
+      if (fits) hi = mid; else lo = mid;
+    }
+    distance = hi;
+    if (pass === 2) break;
+    // 上下居中：树偏下就把注视点压低一点，再重新算距离
+    const b = measureTree(distance, lift, lookY, width, height);
+    const pxPerUnit = (usable * 0.5) / Math.tan((CAMERA_FOV * Math.PI) / 360) / distance;
+    lookY -= ((b.minY + b.maxY) / 2 - usable / 2) / pxPerUnit;
+  }
+  return { lift, distance: distance * 1.004, lookY };
+}
+
+// 按当前俯仰摆相机：在预先算好的几档之间插值
+function applyView() {
+  const f = ((pitch - PITCH_MIN) / (PITCH_MAX - PITCH_MIN)) * (VIEW_STEPS - 1);
+  const i = Math.min(VIEW_STEPS - 2, Math.max(0, Math.floor(f)));
+  const t = f - i;
+  const a = viewTable[i];
+  const b = viewTable[i + 1];
+  placeCamera(a.distance + (b.distance - a.distance) * t, pitch, a.lookY + (b.lookY - a.lookY) * t);
 }
 
 function fitCamera() {
@@ -694,25 +1393,14 @@ function fitCamera() {
   camera.aspect = width / usable;
   camera.setViewOffset(width, usable, 0, 0, width, height);
 
-  const margin = 10;
-  let distance = 12;
-  for (let pass = 0; pass < 3; pass++) {
-    let lo = 6;
-    let hi = 120;
-    for (let i = 0; i < 24; i++) {
-      const mid = (lo + hi) / 2;
-      const b = measureTree(mid, width, height);
-      const fits = b.minX >= margin && b.maxX <= width - margin && b.minY >= margin && b.maxY <= usable - margin;
-      if (fits) hi = mid; else lo = mid;
-    }
-    distance = hi;
-    // 上下居中：树偏下就把注视点压低一点，再重新算距离
-    const b = measureTree(distance, width, height);
-    const pxPerUnit = (usable * 0.5) / Math.tan((CAMERA_FOV * Math.PI) / 360) / distance;
-    lookY -= ((b.minY + b.maxY) / 2 - usable / 2) / pxPerUnit;
+  viewTable.length = 0;
+  for (let i = 0; i < VIEW_STEPS; i++) {
+    viewTable.push(solveView(PITCH_MIN + ((PITCH_MAX - PITCH_MIN) * i) / (VIEW_STEPS - 1), width, height, usable));
   }
-  placeCamera(distance * 1.004);
-  foliage.material.uniforms.uPxPerUnit.value = renderer.domElement.height * 0.5 * camera.projectionMatrix.elements[5];
+  applyView();
+  const pxPerUnit = renderer.domElement.height * 0.5 * camera.projectionMatrix.elements[5];
+  foliage.material.uniforms.uPxPerUnit.value = pxPerUnit;
+  snow.material.uniforms.uPxPerUnit.value = pxPerUnit;
 }
 
 // ---------------------------------------------------------------------------
@@ -732,16 +1420,20 @@ function animate(ms) {
     yaw += yawVelocity * dt;
   }
   pivot.rotation.y = yaw;
+  shadeOrnaments(yaw);
 
   foliage.material.uniforms.uTime.value = swayTime;
+  snow.material.uniforms.uTime.value = swayTime;
   for (const u of ribbonUniforms) u.uTime.value = swayTime;
   star.userData.core.rotation.y += dt * 0.6;
+  star.userData.ring.rotation.z += dt * 0.35;
 
   for (let i = 0; i < ornaments.length; i++) {
     const sprite = ornaments[i];
     sprite.material.rotation = Math.sin(swayTime * SWAY_SPEED + sprite.userData.phase) * SWAY_AMPLITUDE
       + Math.sin(i * TILT_STEP) * TILT_AMPLITUDE;
   }
+  syncAttachments();
 
   renderer.render(scene, camera);
 }
