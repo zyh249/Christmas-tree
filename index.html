@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="loading">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -122,10 +122,524 @@
     #status { max-width: 34vw; min-height: 44px; align-items: center; }
     .actions { flex-wrap: nowrap; }
   }
+  /* 载入层：盖住整个画面，载入动画放完后移除；载入期间按钮条藏起来，星闪时淡入 */
+  #loader {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: #060b12;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  #loader.revealing { background: transparent; }
+  #loader.passthrough { pointer-events: none; }
+  #loaderCanvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .loader-count {
+    position: relative;
+    font-size: clamp(44px, 12vmin, 96px);
+    font-weight: 200;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+    color: #ffeccb;
+    text-shadow: 0 0 18px rgba(255, 196, 104, 0.75), 0 0 46px rgba(255, 160, 70, 0.4);
+    transition: opacity 0.5s ease, transform 0.6s ease;
+  }
+  .loader-count small { font-size: 0.38em; margin-left: 0.1em; opacity: 0.8; }
+  .loader-caption {
+    position: relative;
+    margin: 14px 0 0;
+    padding-left: 0.5em;
+    font-size: 13px;
+    letter-spacing: 0.5em;
+    color: rgba(255, 233, 190, 0.72);
+    transition: opacity 0.5s ease;
+  }
+  #loader.texting .loader-count { opacity: 0; transform: scale(0.82); }
+  #loader.texting .loader-caption { opacity: 0; }
+  #loader.failed .loader-count { display: none; }
+  #loader.failed .loader-caption { letter-spacing: 0.08em; padding: 0 24px; font-size: 15px; line-height: 1.6; text-align: center; }
+  @media (prefers-reduced-motion: reduce) {
+    .loader-count { transition: opacity 0.5s ease; }
+    #loader.texting .loader-count { transform: none; }
+  }
+  .hud { transition: opacity 0.8s ease; }
+  html.loading .hud { opacity: 0; visibility: hidden; }
 </style>
 </head>
 <body>
-<canvas id="scene" aria-label="可以拖动旋转和俯仰的 3D 圣诞树"></canvas>
+<div id="loader" role="progressbar" aria-label="正在加载圣诞树" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-phase="swirl">
+  <canvas id="loaderCanvas" aria-hidden="true"></canvas>
+  <div class="loader-count" id="loaderCount"><span id="loaderNum">0</span><small>%</small></div>
+  <p class="loader-caption" id="loaderCaption">正在点亮圣诞树</p>
+</div>
+<script>
+// 载入动画。放在 three.min.js 前面，脚本还在下载时就开始动：
+// 星空里金色粒子转成旋涡，中间计数 0→100%（跟着真实进度走，见 reach）→ 粒子聚成「Merry Christmas」
+// → 文字炸开、粒子飞到树上、画面从下往上亮出整棵树 → 树顶星闪一下 → 载入层移除。
+// 主脚本通过 window.xmasLoader 报进度（reach）、交出树上各点在屏幕上的位置（sceneReady）。
+(function () {
+  'use strict';
+  const root = document.documentElement;
+  const box = document.getElementById('loader');
+  // 载入层自己出了问题就直接撤掉，不挡着树
+  function bail() {
+    root.classList.remove('loading');
+    if (box && box.parentNode) box.parentNode.removeChild(box);
+    window.xmasLoader = null;
+  }
+  try { startLoader(); } catch (err) { bail(); }
+
+  function startLoader() {
+    const cvs = document.getElementById('loaderCanvas');
+    const ctx = cvs.getContext('2d');
+    if (!ctx) throw new Error('画不了 2D');
+    const numEl = document.getElementById('loaderNum');
+    const captionEl = document.getElementById('loaderCaption');
+    const still = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+    // 各段时长（秒）
+    const MIN_SWIRL = 1.6;     // 计数最快也要这么久才到 100%
+    const GATHER = 0.8;        // 每颗粒子飞到字上的时间
+    const GATHER_STAGGER = 0.25;
+    const HOLD = 0.6;          // 字成形后停一会儿，一道光扫过
+    const BURST = 0.3;         // 炸开
+    const FLY = 0.85;          // 每颗粒子飞到树上的时间
+    const FLY_STAGGER = 0.35;
+    const FLARE = 1.0;         // 树顶星闪
+    const REVEAL_DELAY = 0.35; // 粒子起飞后过这么久，画面才开始从下往上亮出整棵树
+    const REVEAL = 0.85;       // 亮出整棵树用多久（和粒子落完同时亮完，接着星闪）
+    const STILL_IN = 0.4;      // 减少动态效果时：字淡入多久
+    const STILL_TEXT = 1.0;    //               字完全显示后停多久
+    const STILL_FADE = 0.8;    //               整层淡出多久
+    const FAIL_WAIT = 6;       // 页面载完后场景在、进度却迟迟不到 100%，最多再等这么久就进场
+    const TRAIL_BACK = [0.07, 0];   // 飞行时先画拖尾（路径上稍早的位置），再画粒子本身
+    const TRAIL_DIM = [0.35, 1];
+    const FONT = '"Snell Roundhand", "Segoe Script", "Dancing Script", "Brush Script MT", cursive';
+    // 粒子颜色和占比：金、暖白、琥珀、珊瑚、薄荷绿
+    const COLORS = [['255, 214, 130', 0.45], ['255, 246, 228', 0.25], ['255, 178, 84', 0.17], ['255, 150, 128', 0.07], ['141, 227, 182', 0.06]];
+
+    let W = 0, H = 0, dpr = 1;
+    function resize() {
+      W = window.innerWidth;
+      H = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cvs.width = Math.max(1, Math.round(W * dpr));
+      cvs.height = Math.max(1, Math.round(H * dpr));
+    }
+    resize();
+
+    function makeSprite(rgb) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 32;
+      const g = c.getContext('2d');
+      const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+      grad.addColorStop(0.16, `rgba(${rgb}, 0.95)`);
+      grad.addColorStop(0.42, `rgba(${rgb}, 0.3)`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 32, 32);
+      return c;
+    }
+    const sprites = COLORS.map((c) => makeSprite(c[0]));
+
+    // 粒子：旋涡里的位置按三条旋臂（对数螺线）撒开，里圈转得快
+    const N = Math.round(Math.min(1500, Math.max(700, (W * H) / 900)));
+    const rad = new Float32Array(N), ang = new Float32Array(N), spin = new Float32Array(N), size = new Float32Array(N);
+    const seed = new Float32Array(N), lagA = new Float32Array(N), lagB = new Float32Array(N), bend = new Float32Array(N);
+    const col = new Uint8Array(N);
+    const px = new Float32Array(N), py = new Float32Array(N);     // 这一帧的位置
+    const ax = new Float32Array(N), ay = new Float32Array(N);     // 这一段的起点
+    const tx = new Float32Array(N), ty = new Float32Array(N);     // 字上的位置
+    const vx = new Float32Array(N), vy = new Float32Array(N);     // 炸开的速度
+    const gx = new Float32Array(N), gy = new Float32Array(N);     // 树上的位置（每帧重新投影）
+    for (let i = 0; i < N; i++) {
+      rad[i] = 0.16 + 0.84 * Math.sqrt(Math.random());
+      const dust = i % 5 === 0;
+      ang[i] = dust ? Math.random() * Math.PI * 2 : (i % 3) * 2.0944 - Math.log(rad[i]) * 2.6 + (Math.random() - 0.5) * 0.7;
+      spin[i] = 0.5 / Math.sqrt(rad[i]);
+      size[i] = 0.8 + Math.pow(Math.random(), 2.2) * 2.0;
+      seed[i] = Math.random() * 100;
+      lagA[i] = Math.random() * GATHER_STAGGER;
+      lagB[i] = Math.random() * FLY_STAGGER;
+      bend[i] = (Math.random() < 0.5 ? -1 : 1) * (0.15 + Math.random() * 0.25);
+      let roll = Math.random(), k = 0;
+      while (k < COLORS.length - 1 && roll > COLORS[k][1]) { roll -= COLORS[k][1]; k++; }
+      col[i] = k;
+    }
+
+    // 背景星星
+    const STARS = 170;
+    const sx = new Float32Array(STARS), sy = new Float32Array(STARS), ss = new Float32Array(STARS), sp = new Float32Array(STARS);
+    for (let i = 0; i < STARS; i++) {
+      sx[i] = Math.random(); sy[i] = Math.random();
+      ss[i] = 0.6 + Math.random() * 1.2; sp[i] = Math.random() * 10;
+    }
+
+    const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+    const clamp01 = (t) => Math.min(1, Math.max(0, t));
+
+    function swirlAt(i, clock, p) {
+      const portrait = W / H < 0.9;
+      const R = (portrait ? 0.52 : 0.46) * Math.min(W, H * 1.3);
+      const r = rad[i] * R * (1 - 0.25 * p) * (1 + 0.035 * Math.sin(clock * 1.7 + seed[i]));
+      const a = ang[i] + (still ? 0 : spin[i] * clock * (1 + p));
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r * (portrait ? 0.85 : 0.56);    // 斜着看的盘面（竖屏上压得少一点）
+      px[i] = W / 2 + x * 0.97 + y * 0.24;                    // 盘面整体斜一点（约 14°）
+      py[i] = H / 2 - x * 0.24 + y * 0.97;
+    }
+
+    // 把字写到一块离屏画布上，从字的笔画里取点，作为粒子要聚到的位置；keepTargets 为真时只重画字的光晕
+    let textInfo = null;
+    function layoutText(keepTargets) {
+      const lines = W / H < 0.9 ? ['Merry', 'Christmas'] : ['Merry Christmas'];
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.ceil(W));
+      off.height = Math.max(1, Math.ceil(H));
+      const g = off.getContext('2d');
+      g.font = `700 100px ${FONT}`;
+      let widest = 1;
+      for (const l of lines) widest = Math.max(widest, g.measureText(l).width);
+      const fontSize = Math.max(24, Math.min((0.84 * W * 100) / widest, (lines.length === 1 ? 0.22 : 0.15) * H, 150));
+      const font = `700 ${fontSize}px ${FONT}`;
+      const lineGap = fontSize * 1.1;
+      const lineY = (k) => H / 2 + (k - (lines.length - 1) / 2) * lineGap;
+      g.font = font;
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillStyle = '#fff';
+      if (!keepTargets) {
+        lines.forEach((l, k) => g.fillText(l, W / 2, lineY(k)));
+        const data = g.getImageData(0, 0, off.width, off.height).data;
+        const pts = [];
+        for (let y = 0; y < off.height; y += 2) {
+          for (let x = 0; x < off.width; x += 2) if (data[(y * off.width + x) * 4 + 3] > 140) pts.push(x, y);
+        }
+        const count = pts.length / 2;
+        for (let i = 0; i < N; i++) {
+          if (count > 0) {
+            const k = Math.floor(Math.random() * count);
+            tx[i] = pts[k * 2] + (Math.random() - 0.5) * 1.5;
+            ty[i] = pts[k * 2 + 1] + (Math.random() - 0.5) * 1.5;
+          } else {                                            // 字没画出来：聚成一个圆环
+            const a = (i / N) * Math.PI * 2;
+            tx[i] = W / 2 + Math.cos(a) * 0.25 * Math.min(W, H);
+            ty[i] = H / 2 + Math.sin(a) * 0.25 * Math.min(W, H);
+          }
+        }
+      }
+      let left = W, right = 0;
+      for (let i = 0; i < N; i++) { left = Math.min(left, tx[i]); right = Math.max(right, tx[i]); }
+      // 字本身也淡淡画一层，带金色光晕
+      const glow = document.createElement('canvas');
+      glow.width = cvs.width;
+      glow.height = cvs.height;
+      const gg = glow.getContext('2d');
+      gg.scale(dpr, dpr);
+      gg.font = font;
+      gg.textAlign = 'center';
+      gg.textBaseline = 'middle';
+      const grad = gg.createLinearGradient(0, H / 2 - fontSize, 0, H / 2 + fontSize);
+      grad.addColorStop(0, '#fff4d2');
+      grad.addColorStop(0.5, '#ffcf72');
+      grad.addColorStop(1, '#e49a3e');
+      gg.fillStyle = grad;
+      gg.shadowColor = 'rgba(255, 186, 84, 0.95)';
+      gg.shadowBlur = fontSize * 0.3 * dpr;
+      lines.forEach((l, k) => gg.fillText(l, W / 2, lineY(k)));
+      textInfo = { glow, left, right };
+    }
+
+    let clock = 0, last = performance.now();
+    let phase = 'swirl', phaseClock = 0;
+    let cap = 0, shown = 0, bridge = null, failed = false, flareClock = -1, interactive = false;
+    let treePts = null;
+    const starXY = [0, 0];
+    const api = {
+      // 主脚本报进度：three.js 到了、场景建好、第一帧画出、音乐合成完
+      reach(f) { cap = Math.max(cap, Math.min(1, f)); },
+      // 主脚本交出：pick(n) 在树上随机取 n 个点；project(点, 输出) 投到屏幕；star(输出) 树顶星在屏幕上的位置
+      sceneReady(b) { bridge = b; }
+    };
+    window.xmasLoader = api;
+
+    function setPhase(p) {
+      phase = p;
+      phaseClock = 0;
+      box.dataset.phase = p;
+    }
+
+    // 页面全部载完时场景还没建好：主脚本没跑起来（three.js 没下载到、或浏览器画不了 3D），直说
+    window.addEventListener('load', () => {
+      if (!bridge) {
+        failed = true;
+        box.classList.add('failed');
+        box.dataset.phase = 'failed';
+        box.setAttribute('aria-valuetext', '加载失败');
+        captionEl.textContent = '圣诞树没能加载出来，请刷新页面再试。';
+        return;
+      }
+      setTimeout(() => { if (phase === 'swirl') cap = 1; }, FAIL_WAIT * 1000);
+    }, { once: true });
+
+    // 转屏、改窗口大小：画布跟着变；已经在聚字、炸开、飞的粒子按比例挪到新画面。
+    // 聚字时字按新画面重新排、粒子改飞向新字形；炸开时起点和速度一起按比例缩放，只重画字的光晕。
+    // 这里出了错也直接撤掉载入层
+    function onResize() {
+      try {
+        const ow = W, oh = H;
+        resize();
+        if (ow <= 0 || oh <= 0) return;
+        const sx = W / ow, sy = H / oh;
+        if (phase === 'text' || phase === 'burst' || phase === 'fly') {
+          for (let i = 0; i < N; i++) { ax[i] *= sx; ay[i] *= sy; px[i] *= sx; py[i] *= sy; }
+        }
+        if (phase === 'burst') {
+          for (let i = 0; i < N; i++) { tx[i] *= sx; ty[i] *= sy; vx[i] *= sx; vy[i] *= sy; }
+        }
+        if (textInfo && (phase === 'text' || phase === 'burst' || phase === 'fade')) layoutText(phase !== 'text');
+      } catch (err) {
+        window.removeEventListener('resize', onResize);
+        bail();
+      }
+    }
+    window.addEventListener('resize', onResize);
+
+    function startReveal() {
+      interactive = true;
+      root.classList.remove('loading');       // 按钮条淡入
+      box.classList.add('passthrough');       // 从这时起可以直接拖树、点按钮
+    }
+
+    function finish() {
+      window.removeEventListener('resize', onResize);
+      if (box.parentNode) box.parentNode.removeChild(box);
+      window.xmasLoader = null;                // 放完了，主脚本不会再找它；画布和粒子随之释放
+    }
+
+    // 每一帧：推进阶段、画一帧。哪一步出了错就直接撤掉载入层（露出树和按钮），不让它一直挡着
+    function step(now) {
+      let more = false;
+      try { more = advance(now); } catch (err) { window.removeEventListener('resize', onResize); bail(); return; }
+      if (more) requestAnimationFrame(step);
+    }
+
+    // 返回 false 表示不再画下一帧（放完了，或者已经显示加载失败）
+    function advance(now) {
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      clock += dt;
+      phaseClock += dt;
+
+      if (failed) {                            // 加载失败：画最后一帧就停，只留提示
+        draw();
+        window.removeEventListener('resize', onResize);
+        return false;
+      }
+      if (phase === 'swirl') {
+        // three.js 还在下载时计数慢慢往 55% 爬（不会停着不动），到了之后才按主脚本报的进度往上走
+        const allowed = Math.max(cap, 0.55 * (1 - Math.exp(-clock / 2.5)));
+        const target = Math.min(allowed, clock / MIN_SWIRL);
+        shown += (target - shown) * (1 - Math.exp(-dt * 5));
+        if (target - shown < 0.004) shown = target;
+        const pct = Math.floor(shown * 100 + 1e-6);
+        if (numEl.textContent !== String(pct)) {
+          numEl.textContent = String(pct);
+          box.setAttribute('aria-valuenow', String(pct));
+        }
+        if (shown >= 1 && bridge && !failed) {
+          layoutText();
+          for (let i = 0; i < N; i++) { swirlAt(i, clock, 1); ax[i] = px[i]; ay[i] = py[i]; }
+          box.classList.add('texting');
+          setPhase('text');
+        }
+      } else if (phase === 'text') {
+        if (phaseClock >= (still ? STILL_IN + STILL_TEXT : GATHER + GATHER_STAGGER + HOLD)) {
+          if (still) { startReveal(); setPhase('fade'); }
+          else {
+            for (let i = 0; i < N; i++) {
+              let dx = tx[i] - W / 2, dy = ty[i] - H / 2;
+              const len = Math.hypot(dx, dy) || 1;
+              const turn = (Math.random() - 0.5) * 1.2;
+              const c = Math.cos(turn), s = Math.sin(turn);
+              const speed = 160 + Math.random() * 520;
+              vx[i] = ((dx * c - dy * s) / len) * speed;
+              vy[i] = ((dx * s + dy * c) / len) * speed;
+            }
+            treePts = bridge.pick(N);
+            setPhase('burst');
+          }
+        }
+      } else if (phase === 'burst') {
+        if (phaseClock >= BURST) {
+          for (let i = 0; i < N; i++) { ax[i] = px[i]; ay[i] = py[i]; }
+          box.classList.add('revealing');
+          setPhase('fly');
+        }
+      } else if (phase === 'fly') {
+        if (!interactive && phaseClock >= (FLY + FLY_STAGGER) * 0.7) startReveal();
+        if (phaseClock >= FLY + FLY_STAGGER) { flareClock = 0; setPhase('flare'); }   // 粒子都落到树上、树亮完了，星再闪
+      } else if (phase === 'flare') {
+        if (flareClock >= FLARE) { finish(); return false; }
+      } else if (phase === 'fade') {
+        if (phaseClock >= STILL_FADE) { finish(); return false; }
+      }
+      if (flareClock >= 0) flareClock += dt;
+      draw();
+      return true;
+    }
+
+    function drawBackground() {
+      let starAlpha = 1;
+      if (phase === 'fly' || phase === 'flare') {
+        // 粒子落到树上之后，从下往上亮出整棵树：遮罩的下沿从画面底部往上走
+        // 按飞行阶段的时钟算：REVEAL_DELAY + REVEAL 正好等于粒子最晚落完的时刻
+        const e = phase === 'flare' ? 1 : easeInOut(clamp01((phaseClock - REVEAL_DELAY) / REVEAL));
+        const edge = H * 1.3 * (1 - e);         // e = 0：渐变带在画面下方，整屏全遮；e = 1：下沿到顶，全露
+        if (edge > 0) {
+          const g = ctx.createLinearGradient(0, edge - H * 0.3, 0, edge);
+          g.addColorStop(0, 'rgba(6, 11, 18, 1)');
+          g.addColorStop(1, 'rgba(6, 11, 18, 0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, W, edge);
+        }
+        starAlpha = 1 - e;
+      } else if (phase === 'fade') {
+        starAlpha = 1;
+        ctx.fillStyle = '#060b12';
+        ctx.fillRect(0, 0, W, H);
+      } else {
+        ctx.fillStyle = '#060b12';
+        ctx.fillRect(0, 0, W, H);
+        const g = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.6);
+        g.addColorStop(0, 'rgba(46, 64, 112, 0.42)');
+        g.addColorStop(0.5, 'rgba(22, 34, 66, 0.22)');
+        g.addColorStop(1, 'rgba(6, 11, 18, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+      }
+      if (starAlpha > 0.01) {
+        ctx.fillStyle = '#fff6e0';
+        for (let i = 0; i < STARS; i++) {
+          ctx.globalAlpha = starAlpha * (still ? 0.6 : 0.35 + 0.35 * Math.sin(clock * 1.6 + sp[i]));
+          ctx.fillRect(sx[i] * W, sy[i] * H, ss[i], ss[i]);
+        }
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    function drawParticle(i, alpha, scale) {
+      if (alpha <= 0.01) return;
+      const s = size[i] * scale * 2.2;
+      ctx.globalAlpha = Math.min(1, alpha);
+      ctx.drawImage(sprites[col[i]], px[i] - s, py[i] - s, s * 2, s * 2);
+    }
+
+    function drawFlare() {
+      bridge.star(starXY);
+      const f = clamp01(flareClock / FLARE);
+      const peak = f < 0.16 ? f / 0.16 : Math.pow(1 - (f - 0.16) / 0.84, 1.5);
+      const m = Math.min(W, H);
+      const glowR = m * (0.06 + 0.16 * Math.min(1, f / 0.16));
+      ctx.globalAlpha = peak;
+      ctx.drawImage(sprites[1], starXY[0] - glowR, starXY[1] - glowR, glowR * 2, glowR * 2);
+      const lenX = W * 0.36 * (0.4 + 0.6 * peak), lenY = m * 0.2 * (0.4 + 0.6 * peak);
+      ctx.drawImage(sprites[1], starXY[0] - lenX, starXY[1] - 3, lenX * 2, 6);
+      ctx.drawImage(sprites[0], starXY[0] - 3, starXY[1] - lenY, 6, lenY * 2);
+      ctx.globalAlpha = (1 - f) * 0.7;
+      ctx.strokeStyle = 'rgb(255, 222, 160)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(starXY[0], starXY[1], m * 0.32 * easeInOut(f), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    function draw() {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, W, H);
+      drawBackground();
+      ctx.globalCompositeOperation = 'lighter';
+      const tw = (i) => 0.62 + 0.38 * Math.sin(clock * 3.1 + seed[i]);
+
+      if (phase === 'swirl' && !still) {
+        for (let i = 0; i < N; i++) { swirlAt(i, clock, shown); drawParticle(i, tw(i), 1); }
+      } else if (phase === 'text' && !still) {
+        const holdT = phaseClock - GATHER - GATHER_STAGGER;
+        const sweep = textInfo.left - 80 + (textInfo.right - textInfo.left + 160) * clamp01(holdT / HOLD);
+        for (let i = 0; i < N; i++) {
+          const e = easeInOut(clamp01((phaseClock - lagA[i]) / GATHER));
+          const mx = (ax[i] + tx[i]) / 2 + (ay[i] - ty[i]) * bend[i];
+          const my = (ay[i] + ty[i]) / 2 + (tx[i] - ax[i]) * bend[i];
+          const u = 1 - e;
+          px[i] = u * u * ax[i] + 2 * u * e * mx + e * e * tx[i];
+          py[i] = u * u * ay[i] + 2 * u * e * my + e * e * ty[i];
+          const near = holdT > 0 ? Math.max(0, 1 - Math.abs(px[i] - sweep) / 46) : 0;
+          drawParticle(i, tw(i) * (0.8 + 0.2 * e) + near * 0.8, 1 - 0.25 * e + near * 0.7);
+        }
+        ctx.globalAlpha = 0.42 * clamp01((phaseClock - GATHER * 0.6) / GATHER);
+        ctx.drawImage(textInfo.glow, 0, 0, W, H);
+      } else if (phase === 'text' && still) {
+        ctx.globalAlpha = clamp01(phaseClock / STILL_IN);
+        ctx.drawImage(textInfo.glow, 0, 0, W, H);
+      } else if (phase === 'burst') {
+        const k = 5;
+        const d = (1 - Math.exp(-k * phaseClock)) / k;
+        for (let i = 0; i < N; i++) {
+          px[i] = tx[i] + vx[i] * d;
+          py[i] = ty[i] + vy[i] * d;
+          drawParticle(i, tw(i) + 0.3, 1);
+        }
+        const flash = 1 - clamp01(phaseClock / BURST);
+        ctx.globalAlpha = 0.5 + 0.5 * flash;
+        if (flash > 0) ctx.drawImage(textInfo.glow, 0, 0, W, H);
+        ctx.globalAlpha = 0.35 * flash;
+        const m = Math.max(W, H);
+        ctx.drawImage(sprites[1], W / 2 - m * 0.5, H / 2 - m * 0.3, m, m * 0.6);
+      } else if (phase === 'fly') {
+        bridge.project(treePts, gx, gy);
+        for (let i = 0; i < N; i++) {
+          const l = clamp01((phaseClock - lagB[i]) / FLY);
+          const ex = Number.isFinite(gx[i]) ? gx[i] : W / 2, ey = Number.isFinite(gy[i]) ? gy[i] : H / 2;
+          const mx = (ax[i] + ex) / 2 + (ay[i] - ey) * bend[i];
+          const my = (ay[i] + ey) / 2 + (ex - ax[i]) * bend[i] - 0.12 * H;
+          const glow = tw(i) + 0.3;
+          const land = l > 0.82 ? (l - 0.82) / 0.18 : 0;   // 落到树上那一下亮一亮再消失
+          // 先画一颗淡一点的拖尾（路径上稍早的位置），再画粒子本身
+          for (let k = 0; k < 2; k++) {
+            const e = easeInOut(clamp01(l - TRAIL_BACK[k]));
+            const u = 1 - e;
+            px[i] = u * u * ax[i] + 2 * u * e * mx + e * e * ex;
+            py[i] = u * u * ay[i] + 2 * u * e * my + e * e * ey;
+            if (l > 0 && l < 1) drawParticle(i, glow * TRAIL_DIM[k] * (1 - land * land), 1.15 - 0.45 * e + land * 0.9);
+            else if (l === 0 && k === 1) drawParticle(i, glow, 1.15);
+          }
+        }
+      } else if (phase === 'fade') {
+        // 减少动态效果：字和整层一起淡出，不画粒子飞行
+        ctx.globalAlpha = 1;
+        ctx.drawImage(textInfo.glow, 0, 0, W, H);
+        box.style.opacity = String(1 - clamp01(phaseClock / STILL_FADE));
+      }
+      if (flareClock >= 0 && !still) drawFlare();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+    }
+
+    requestAnimationFrame(step);
+  }
+})();
+</script>
+<canvas id="scene"aria-label="可以拖动旋转和俯仰的 3D 圣诞树"></canvas>
 <div class="hud" id="hud">
   <p id="status" role="status" aria-live="polite">左右拖动旋转，上下拖动俯仰，上传图片可换掉爱心。</p>
   <div class="actions">
@@ -139,6 +653,7 @@
 <script src="./lib/three.min.js"></script>
 <script>
 'use strict';
+if (window.xmasLoader) window.xmasLoader.reach(0.6);   // three.js 到了
 
 // ---------------------------------------------------------------------------
 // 参数。树体、挂点、螺旋、摆动、拖动的数值都取自参考页。
@@ -1455,8 +1970,45 @@ function animate(ms) {
 
 window.addEventListener('resize', fitCamera);
 fitCamera();
+
+// 告诉载入动画（页面开头那段）：场景建好了；飞成树时要用的树上各点、树顶星在屏幕上的位置从这里取（CSS 像素）
+if (window.xmasLoader) {
+  const v = new THREE.Vector3();
+  const leaf = foliage.geometry.attributes.position;
+  window.xmasLoader.sceneReady({
+    pick(n) {
+      const out = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) {
+        const k = Math.floor(Math.random() * leaf.count);
+        out[i * 3] = leaf.getX(k); out[i * 3 + 1] = leaf.getY(k); out[i * 3 + 2] = leaf.getZ(k);
+      }
+      return out;
+    },
+    project(points, outX, outY) {
+      const w = window.innerWidth, h = window.innerHeight;
+      for (let i = 0; i < outX.length; i++) {
+        v.set(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]).applyMatrix4(foliage.matrixWorld).project(camera);
+        outX[i] = ((v.x + 1) / 2) * w;
+        outY[i] = ((1 - v.y) / 2) * h;
+      }
+    },
+    star(out) {
+      star.getWorldPosition(v).project(camera);
+      out[0] = ((v.x + 1) / 2) * window.innerWidth;
+      out[1] = ((1 - v.y) / 2) * window.innerHeight;
+    }
+  });
+  window.xmasLoader.reach(0.85);
+}
+
 requestAnimationFrame(animate);
-requestAnimationFrame(() => setTimeout(setupMusic, 0));   // 先画出树，再合成音乐（慢手机上合成要几百毫秒）
+requestAnimationFrame(() => {
+  if (window.xmasLoader) window.xmasLoader.reach(0.92);   // 第一帧画出来了
+  // 先画出树，再合成音乐（慢手机上合成要几百毫秒）；合成完（成不成都算）进度到 100%
+  setTimeout(() => {
+    try { setupMusic(); } finally { if (window.xmasLoader) window.xmasLoader.reach(1); }
+  }, 0);
+});
 </script>
 </body>
 </html>
