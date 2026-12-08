@@ -131,7 +131,7 @@
   <div class="actions">
     <button id="uploadBtn" type="button">上传图片</button>
     <button id="restoreBtn" type="button">恢复爱心</button>
-    <button id="musicBtn" type="button" aria-pressed="false">播放音乐</button>
+    <button id="musicBtn" type="button" aria-pressed="true">关闭音乐</button>
   </div>
   <input id="fileInput" type="file" accept="image/*" hidden>
 </div>
@@ -210,7 +210,8 @@ const STAR_COUNT = 520;
 
 // 《铃儿响叮当》副歌（1857 年发表，早已过版权期）。每项是 [音名, 拍数]。
 const MUSIC_BEAT = 0.3;                     // 一拍多少秒
-const MUSIC_VOLUME = 0.2;
+const MUSIC_RATE = 22050;                   // 合成音乐的采样率
+const MUSIC_PEAK = 0.75;                    // 合成出来最响处的幅度（满幅是 1）
 const NOTE_HZ = { C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99 };
 const MUSIC_SCORE = [
   ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['E5', 1], ['E5', 2], ['E5', 1], ['G5', 1], ['C5', 1.5], ['D5', 0.5], ['E5', 4],
@@ -224,6 +225,7 @@ const MSG_REPLACED = '已换上新图片。';
 const MSG_RESTORED = '已恢复粉色爱心。';
 const MSG_FAILED = '图片读取失败，已保留当前挂饰，请换一张图片再试。';
 const MSG_NO_MUSIC = '这个浏览器放不了音乐。';
+const MSG_TAP_FOR_MUSIC = '点一下圣诞树或画面空白处，开始播放音乐。';
 const MSG_HINT = document.getElementById('status').textContent;   // 页面上原本那句操作提示
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -1134,111 +1136,124 @@ fileInput.addEventListener('change', () => {
 restoreBtn.addEventListener('click', restoreHearts);
 
 // ---------------------------------------------------------------------------
-// 音乐：浏览器现场合成，不带音频文件。浏览器不许网页自己出声，所以点了按钮才开始。
+// 音乐：打开页面就要放。整首在页面里合成成一段 WAV（不下载任何文件），用 <audio> 循环播放。
+// 不用 Web Audio 直接出声：iPhone 打开静音键时网页的 Web Audio 没有声音，<audio> 不受影响。
+// 大多数浏览器（尤其手机）不许没被碰过的网页出声：放不了就提示一句，等用户第一次点按或拖动页面任何地方再放。
 // ---------------------------------------------------------------------------
 const MUSIC_LOOP_SECONDS = MUSIC_SCORE.reduce((sum, note) => sum + note[1], 0) * MUSIC_BEAT;
-let audioCtx = null;        // 第一次点「播放音乐」时才创建
-let musicMaster = null;
-let musicOn = false;
-let musicNextLoopAt = 0;    // 下一遍从音频时钟的哪一刻开始
-let musicLoopsScheduled = 0;
-let musicTimer = 0;
-let musicSyncSeq = 0;       // 每发起一次启动或暂停就加一，用来认出迟到的旧结果
+let musicOn = true;         // 用户想不想放：打开页面默认想放，按钮用来关
+let musicAudio = null;      // 放音乐的 <audio>；合成或编码失败时为 null
+let musicPlaySeq = 0;       // 每调一次 play() 加一，用来认出迟到的旧结果
+let musicReady = false;     // setupMusic 跑完了（不管成没成）
 
-// 一个音：基音加两个泛音，起音很快、慢慢衰减，像八音盒
-function playNote(ctx, out, hz, when, seconds) {
-  const ring = Math.max(0.5, seconds * 1.6);
-  const envelope = ctx.createGain();
-  envelope.gain.setValueAtTime(0.0001, when);
-  envelope.gain.exponentialRampToValueAtTime(1, when + 0.008);
-  envelope.gain.exponentialRampToValueAtTime(0.0001, when + ring);
-  envelope.connect(out);
-  for (const [multiple, level] of [[1, 0.6], [2, 0.28], [4, 0.1]]) {
-    const osc = ctx.createOscillator();
-    const part = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = hz * multiple;
-    part.gain.value = level;
-    osc.connect(part);
-    part.connect(envelope);
-    osc.start(when);
-    osc.stop(when + ring + 0.05);
-  }
-}
-
-// 从 startAt 起把整首排进音频时钟，返回这一遍结束的时刻
-function scheduleMusicLoop(ctx, out, startAt) {
-  let when = startAt;
+// 合成一遍整首：每个音是基音加两个泛音，起音很快、慢慢衰减，像八音盒。
+// 最后几个音的尾音绕回开头，循环播放时接缝处不断。最后把最响处拉到 MUSIC_PEAK
+function renderMusicSamples() {
+  const total = Math.round(MUSIC_LOOP_SECONDS * MUSIC_RATE);
+  const out = new Float32Array(total);
+  let start = 0;
   for (const [name, beats] of MUSIC_SCORE) {
-    playNote(ctx, out, NOTE_HZ[name], when, beats * MUSIC_BEAT);
-    when += beats * MUSIC_BEAT;
+    const seconds = beats * MUSIC_BEAT;
+    const ring = Math.round(Math.max(0.5, seconds * 1.6) * MUSIC_RATE);
+    const attack = 0.008 * MUSIC_RATE;
+    const s0 = Math.round(start * MUSIC_RATE);
+    const step = (2 * Math.PI * NOTE_HZ[name]) / MUSIC_RATE;
+    for (let k = 0; k < ring; k++) {
+      const env = k < attack ? 0.0001 * Math.pow(10000, k / attack) : Math.pow(0.0001, (k - attack) / (ring - attack));
+      const w = step * k;
+      out[(s0 + k) % total] += env * (0.6 * Math.sin(w) + 0.28 * Math.sin(2 * w) + 0.1 * Math.sin(4 * w));
+    }
+    start += seconds;
   }
-  return when;
+  let peak = 0;
+  for (let i = 0; i < total; i++) peak = Math.max(peak, Math.abs(out[i]));
+  for (let i = 0; i < total; i++) out[i] *= MUSIC_PEAK / peak;
+  return out;
 }
 
-// 定时看一眼：快播完这一遍时把下一遍接上
-function tickMusic() {
-  if (!musicOn || !audioCtx || audioCtx.state !== 'running') return;
-  if (musicNextLoopAt < audioCtx.currentTime) musicNextLoopAt = audioCtx.currentTime + 0.12;
-  if (audioCtx.currentTime > musicNextLoopAt - 1.5) {
-    scheduleMusicLoop(audioCtx, musicMaster, musicNextLoopAt);
-    musicNextLoopAt += MUSIC_LOOP_SECONDS;
-    musicLoopsScheduled++;
-  }
+// 单声道 16 位 PCM 的 WAV 文件
+function encodeWav(samples, rate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const text = (at, s) => { for (let i = 0; i < s.length; i++) v.setUint8(at + i, s.charCodeAt(i)); };
+  text(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); text(8, 'WAVE');
+  text(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  text(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) v.setInt16(44 + i * 2, Math.round(clamp(samples[i], -1, 1) * 32767), true);
+  return new Blob([buf], { type: 'audio/wav' });
 }
 
 function showMusicState() {
-  musicBtn.textContent = musicOn ? '暂停音乐' : '播放音乐';
+  musicBtn.textContent = musicOn ? '关闭音乐' : '打开音乐';
   musicBtn.setAttribute('aria-pressed', String(musicOn));
 }
 
-// 让音频跟上两件事：用户想不想放（musicOn），页面在不在前台。暂停是挂起音频时钟，再放会从停下的地方接着来。
-function syncMusic() {
-  if (musicOn && !audioCtx) {
-    try {
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AudioContextClass();
-      musicMaster = audioCtx.createGain();
-      musicMaster.gain.value = MUSIC_VOLUME;
-      musicMaster.connect(audioCtx.destination);
-    } catch (err) {
-      audioCtx = null;
-      musicOn = false;
-      showMusicState();
-      setStatus(MSG_NO_MUSIC);
-      return;
-    }
-  }
-  if (!audioCtx) return;
-  const shouldPlay = musicOn && !document.hidden;
-  const seq = ++musicSyncSeq;
-  const done = shouldPlay ? audioCtx.resume() : audioCtx.suspend();
-  Promise.resolve(done).then(() => {
-    // 音频那边做完的时候，用户可能已经又点过一次，或者切过前后台：按最新的意图再对一次
-    const want = musicOn && !document.hidden;
-    if (want !== shouldPlay) { syncMusic(); return; }
-    if (shouldPlay && statusEl.textContent === MSG_NO_MUSIC) setStatus(MSG_HINT);   // 重试成功了，撤掉上次的失败提示
-    tickMusic();
-  }, () => {
-    // 启动失败：按钮退回「播放音乐」并提示，点一下可以重试。只认最新那次请求的结果，迟到的旧失败不管
-    if (seq === musicSyncSeq && shouldPlay && musicOn) {
-      musicOn = false;
-      showMusicState();
-      setStatus(MSG_NO_MUSIC);
-    }
-  });
-  if (shouldPlay && !musicTimer) musicTimer = setInterval(tickMusic, 250);
+function musicUnavailable() {
+  musicOn = false;
+  showMusicState();
+  setStatus(MSG_NO_MUSIC);
 }
 
-// 每次点按立刻改「想不想放」，不等音频那边启动完；连点两下就是先开后关
+// 让播放跟上两件事：用户想不想放（musicOn），页面在不在前台。暂停后再放从停下的地方接着来
+function syncMusic() {
+  if (!musicAudio) return;
+  if (!(musicOn && !document.hidden)) { musicAudio.pause(); return; }
+  if (!musicAudio.paused) return;
+  const seq = ++musicPlaySeq;
+  let started;
+  try { started = musicAudio.play(); } catch (err) { started = Promise.reject(err); }
+  Promise.resolve(started).then(() => {
+    if (!(musicOn && !document.hidden)) { musicAudio.pause(); return; }    // 放起来时用户已经关了或切走了
+    if (statusEl.textContent === MSG_TAP_FOR_MUSIC || statusEl.textContent === MSG_NO_MUSIC) setStatus(MSG_HINT);   // 放起来了，撤掉旧提示
+  }, (err) => {
+    if (seq !== musicPlaySeq || !musicOn) return;                         // 迟到的旧结果，或用户已经关了
+    if (err && err.name === 'AbortError') return;                         // 被随后的暂停打断，不算失败
+    if (err && err.name === 'NotAllowedError') setStatus(MSG_TAP_FOR_MUSIC);   // 浏览器要先碰一下页面
+    else musicUnavailable();
+  });
+}
+
 function toggleMusic() {
+  if (musicReady && !musicAudio) { musicUnavailable(); return; }   // 合成失败了：按钮保持「打开音乐」，提示放不了
   musicOn = !musicOn;
   showMusicState();
+  if (!musicOn && statusEl.textContent === MSG_TAP_FOR_MUSIC) setStatus(MSG_HINT);   // 关了就不再让人去点屏幕
   syncMusic();
 }
 
+// 用户第一次碰页面（点按、拖完松手、按键）时，想放而还没放起来，就在这一下里开始放。
+// 点的是音乐按钮本身就不管：交给按钮（被拦着的时候先点「关闭音乐」，不会先响一下再停）
+function onUserGesture(e) {
+  if (e.target instanceof Node && musicBtn.contains(e.target)) return;
+  if (musicOn && musicAudio && musicAudio.paused && !document.hidden) syncMusic();
+}
+
+// 按钮和手势一开始就接上（合成要等第一帧之后，这之间点了也算数）；没合成好时 syncMusic 什么都不做
 musicBtn.addEventListener('click', toggleMusic);
 document.addEventListener('visibilitychange', syncMusic);   // 切到后台就停，回来接着放
+for (const type of ['pointerup', 'touchend', 'click', 'keydown']) document.addEventListener(type, onUserGesture, true);
+// 微信内置浏览器：桥接就绪时放（微信里常用的做法，没在真机上验过）
+document.addEventListener('WeixinJSBridgeReady', syncMusic);
+
+function setupMusic() {
+  try {
+    musicAudio = new Audio();
+    musicAudio.loop = true;
+    musicAudio.preload = 'auto';
+    musicAudio.addEventListener('error', () => { if (musicOn) musicUnavailable(); });
+    musicAudio.src = URL.createObjectURL(encodeWav(renderMusicSamples(), MUSIC_RATE));
+  } catch (err) {
+    musicAudio = null;
+    musicReady = true;
+    if (musicOn) musicUnavailable();
+    return;
+  }
+  musicReady = true;
+  showMusicState();
+  if (window.WeixinJSBridge && window.WeixinJSBridge.invoke) window.WeixinJSBridge.invoke('getNetworkType', {}, syncMusic);
+  syncMusic();                                                // 打开就试着放；被拦就提示点一下
+}
 
 // ---------------------------------------------------------------------------
 // 拖动（鼠标、手指、触控笔同一套）：左右转整个场景，上下改俯仰
@@ -1441,6 +1456,7 @@ function animate(ms) {
 window.addEventListener('resize', fitCamera);
 fitCamera();
 requestAnimationFrame(animate);
+requestAnimationFrame(() => setTimeout(setupMusic, 0));   // 先画出树，再合成音乐（慢手机上合成要几百毫秒）
 </script>
 </body>
 </html>
